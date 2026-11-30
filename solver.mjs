@@ -4,13 +4,19 @@
 // every G1 endpoint phase 2 runs with whatever length still beats the
 // incumbent, and failed phase-2 attempts are memoised per endpoint.
 //
-// Two layers of diversification sit on top of the base plan:
-//  - both orientations (the cube and its inverse) with cross-pollinated
-//    incumbents, in staged passes with phase-1 caps 12, 13, 14;
-//  - once the base plan's budget share is spent, extra passes that relabel
-//    the cube's colours by a whole-cube rotation (U->R->D->L about the F/B
-//    axis, U->F->D->B about the R/L axis), retargeting the two-phase split
-//    at a different axis, which finds decompositions the base axis misses.
+// Round-3 search plan (measured on the practice set): exhaustive cap-13
+// search proves the stubborn positions have NO decomposition with phase 1
+// <= 13 below 20 moves, while cap 14 hides far better ones (15-16 moves)
+// that sit deep in the depth-first order -- in the standard move order the
+// first sub-20 cap-14 decomposition of the hardest practice position sits
+// past node 1.0e9, but in the reversed move order it appears at node 2.2e6.
+// So after a cheap cap-12 warm-up on both frames (cube and inverse) and one
+// standard-order cap-13 pass (which secures the ordinary positions), the
+// remaining budget is spent on cap-14 "dives": the same depth-first search
+// repeated under many different move orders and both frames, each dive
+// carrying the incumbent so far. Every dive covers a different slice of
+// the cap-14 tree, and any one of them can surface a decomposition the
+// others walk past.
 // Everything is budgeted in visited nodes, never wall time, so the same
 // input always produces the same output bytes.
 import {
@@ -82,7 +88,30 @@ function phase2DFS(cperm, eperm, slicePerm, depth, limit, prev, seq2, budget) {
   return false;
 }
 
-function searchCube(cube, budget, maxPhase1, incumbent) {
+// Move iteration orders for the depth-first phase-1 search. An order is a
+// permutation of the 18 moves; permuting the face order (and optionally
+// the quarter/half/counter order inside each face) makes the search walk
+// a different slice of the tree first.
+function faceOrder(faces, ks = [0, 1, 2]) {
+  const out = [];
+  for (const f of faces) for (const k of ks) out.push(f * 3 + k);
+  return out;
+}
+const ORDER_STD = faceOrder([0, 1, 2, 3, 4, 5]);
+const ORDER_REV = Array.from({ length: 18 }, (_, i) => 17 - i);
+const ORDERS = [
+  ORDER_STD,
+  ORDER_REV,
+  faceOrder([5, 4, 3, 2, 1, 0]),
+  faceOrder([3, 4, 5, 0, 1, 2]),
+  faceOrder([0, 1, 2, 3, 4, 5], [2, 1, 0]),
+  faceOrder([2, 3, 4, 5, 0, 1]),
+  faceOrder([4, 5, 0, 1, 2, 3]),
+  faceOrder([1, 0, 3, 2, 5, 4]),
+  faceOrder([5, 4, 3, 2, 1, 0], [2, 1, 0]),
+];
+
+function searchCube(cube, budget, maxPhase1, incumbent, order) {
   let best = incumbent ? mergeSeq(incumbent) : null;
   let bestLen = best ? best.length : 25;
   const failedPhase2 = new Map();
@@ -117,7 +146,8 @@ function searchCube(cube, budget, maxPhase1, incumbent) {
     const h = h1(twist, flip, slice);
     if (depth + h > maxPhase1) return;
     if (depth + h >= bestLen) return;
-    for (let m = 0; m < 18; m++) {
+    for (let oi = 0; oi < 18; oi++) {
+      const m = order[oi];
       if (!allowedNext(m, prev)) continue;
       seq.push(m);
       dfs1(
@@ -134,33 +164,6 @@ function searchCube(cube, budget, maxPhase1, incumbent) {
   return best;
 }
 
-// Face permutations for the two extra axes, over face indices U,R,F,D,L,B.
-const PERMS = [
-  [1, 3, 2, 4, 0, 5], // about the F/B axis: U->R->D->L
-  [2, 1, 3, 5, 4, 0], // about the R/L axis: U->F->D->B
-];
-const FACE_CHARS = 'URFDLB';
-
-function relabel(facelets, perm) {
-  const map = {};
-  for (let f = 0; f < 6; f++) map[FACE_CHARS[f]] = FACE_CHARS[perm[f]];
-  return facelets.replace(/[URFDLB]/g, (ch) => map[ch]);
-}
-
-function mapMoves(seq, perm) {
-  return seq.map((m) => perm[faceOf(m)] * 3 + (m % 3));
-}
-
-function invertPerm(perm) {
-  const inv = new Array(6);
-  for (let f = 0; f < 6; f++) inv[perm[f]] = f;
-  return inv;
-}
-
-// The base two-frame plan runs on at most this many nodes; anything beyond
-// it funds the extra-axis passes.
-const BASE_BUDGET = 40000000;
-
 export function solveCube(facelets, nodeBudget = 40000000) {
   if (!T) T = initTables();
   const cube = fromFacelets(facelets);
@@ -169,83 +172,60 @@ export function solveCube(facelets, nodeBudget = 40000000) {
   const inverse = invertCube(cube);
   const shared = { left: nodeBudget, dead: false };
 
-  const pass = (start, allowance, cap, incumbent) => {
-    if (shared.left <= 0 || allowance <= 0) return incumbent;
-    const sub = { left: Math.min(allowance, shared.left), dead: false };
-    const found = searchCube(start, sub, cap, incumbent);
-    shared.left -= Math.min(allowance, shared.left) - Math.max(0, sub.left);
-    return found ?? incumbent;
-  };
-
-  // --- Base plan (the v2 schedule, budgeted against BASE_BUDGET) ---
+  // Incumbents are kept per frame: `best` solves the cube, `bestInv`
+  // solves its inverse; each pass first crosses the other frame's best
+  // over so no improvement is ever lost between frames.
   let best = null;
   let bestInv = null;
-  const baseBudget = Math.min(nodeBudget, BASE_BUDGET);
-  // Round-2 schedule (measured against the staged v4 plan): the cap-12
-  // passes on both frames exist to establish a strong incumbent cheaply;
-  // everything after that funds ONE long cap-13 pass on the cube frame.
-  // The v4 staging (cap-13/14 split four ways, then extra-axis passes)
-  // spread the same nodes so thin that no pass after cap-13 ever improved
-  // a solution, while the single long cap-13 pass cracks positions the
-  // staged plan leaves at 20 moves. Later passes and the extra-axis stage
-  // below stay in place but normally see no budget, exactly as in v4.
-  const plan = [
-    [cube, 12, 0.08], [inverse, 12, 0.08],
-    [cube, 13, 0.84],
-    [cube, 14, 0.0], [inverse, 14, 0.0],
-    [inverse, 13, 0.0],
-  ];
-  const frames = new Map([[cube, [() => best, (s) => { best = s; }]],
-                          [inverse, [() => bestInv, (s) => { bestInv = s; }]]]);
-  let reserved = baseBudget;
-  for (const [start, cap, share] of plan) {
-    reserved -= Math.floor(baseBudget * share);
-    if (shared.left <= 0) break;
-    const allowance = Math.min(shared.left, Math.floor(baseBudget * share) + Math.max(0, Math.min(shared.left, baseBudget) - reserved));
-    const [get, set] = frames.get(start);
-    const other = start === cube ? bestInv : best;
-    let before = get();
+
+  const pass = (start, cap, allotment, order) => {
+    if (shared.left <= 0 || allotment <= 0) return;
+    const isInv = start === inverse;
+    let inc = isInv ? bestInv : best;
+    const other = isInv ? best : bestInv;
     if (other) {
       const crossed = invertMoveSequence(other);
-      if (!before || crossed.length < before.length) before = crossed;
+      if (!inc || crossed.length < inc.length) inc = crossed;
     }
-    const after = pass(start, Math.max(allowance, 0), cap, before);
-    if (after && (!get() || after.length < get().length)) set(after);
+    const sub = { left: Math.min(allotment, shared.left), dead: false };
+    const startLeft = sub.left;
+    const found = searchCube(start, sub, cap, inc, order);
+    shared.left -= startLeft - Math.max(0, sub.left);
+    const cur = isInv ? bestInv : best;
+    if (found && (!cur || found.length < cur.length)) {
+      if (isInv) bestInv = found; else best = found;
+    }
+  };
+
+  const B = nodeBudget;
+  // Warm-up: cap-12 on both frames establishes a strong incumbent cheaply.
+  pass(cube, 12, Math.floor(B * 0.08), ORDER_STD);
+  pass(inverse, 12, Math.floor(B * 0.08), ORDER_STD);
+  // The proven jackpot dive first, while the incumbent is fresh: on the
+  // hardest practice position the reversed order finds a 15-move
+  // decomposition within ~2.2M nodes (standard order needs ~1.0e9).
+  pass(cube, 14, Math.floor(B * 0.08), ORDER_REV);
+  // One standard-order cap-13 pass: the reliable producer for ordinary
+  // positions (this is the pass that carried the round-2 schedule).
+  pass(cube, 13, Math.floor(B * 0.41), ORDER_STD);
+  // More cap-14 dives under rotating move orders: the cube frame first,
+  // then the inverse frame. Each dive covers a different slice of the
+  // cap-14 tree; the incumbent tightens as dives land.
+  const diveAllot = Math.floor(B * 0.07);
+  const dives = [
+    [cube, ORDERS[2]], [cube, ORDERS[4]], [cube, ORDERS[3]],
+    [inverse, ORDER_REV], [inverse, ORDERS[2]],
+  ];
+  for (const [frame, order] of dives) {
+    if (shared.left <= 0) break;
+    pass(frame, 14, diveAllot, order);
   }
+  // Whatever is left funds one last standard-order cap-14 pass.
+  pass(cube, 14, shared.left, ORDER_STD);
+
   if (bestInv) {
     const sol = invertMoveSequence(bestInv);
     if (!best || sol.length < best.length) best = sol;
-  }
-
-  // --- Extra-axis passes on whatever budget remains ---
-  if (shared.left > 0 && best) {
-    const axisFrames = [];
-    for (const perm of PERMS) {
-      const c = fromFacelets(relabel(facelets, perm));
-      axisFrames.push([c, perm, false]);
-      axisFrames.push([invertCube(c), perm, true]);
-    }
-    const toFrame = (perm, inv) => {
-      const mapped = mapMoves(best, perm);
-      return inv ? invertMoveSequence(mapped) : mapped;
-    };
-    const axisPass = (fi, cap, allowance) => {
-      if (shared.left <= 0 || allowance <= 0) return;
-      const [c, perm, inv] = axisFrames[fi];
-      const found = pass(c, allowance, cap, toFrame(perm, inv));
-      if (!found) return;
-      const unmapped = inv ? invertMoveSequence(found) : found;
-      const back = mergeSeq(mapMoves(unmapped, invertPerm(perm)));
-      if (back.length < best.length) best = back;
-    };
-    // Cap 13 on all four axis frames, then cap 14 splitting the rest.
-    const n = axisFrames.length;
-    for (let i = 0; i < n && shared.left > 0; i++) {
-      axisPass(i, 13, Math.floor(nodeBudget * 0.03));
-    }
-    for (let i = 0; i < n && shared.left > 0; i++) {
-      axisPass(i, 14, Math.floor(shared.left / (n - i)));
-    }
   }
   return best;
 }
