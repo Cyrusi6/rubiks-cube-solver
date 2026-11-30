@@ -4,19 +4,16 @@
 // every G1 endpoint phase 2 runs with whatever length still beats the
 // incumbent, and failed phase-2 attempts are memoised per endpoint.
 //
-// Round-3 search plan (measured on the practice set): exhaustive cap-13
-// search proves the stubborn positions have NO decomposition with phase 1
-// <= 13 below 20 moves, while cap 14 hides far better ones (15-16 moves)
-// that sit deep in the depth-first order -- in the standard move order the
-// first sub-20 cap-14 decomposition of the hardest practice position sits
-// past node 1.0e9, but in the reversed move order it appears at node 2.2e6.
-// So after a cheap cap-12 warm-up on both frames (cube and inverse) and one
-// standard-order cap-13 pass (which secures the ordinary positions), the
-// remaining budget is spent on cap-14 "dives": the same depth-first search
-// repeated under many different move orders and both frames, each dive
-// carrying the incumbent so far. Every dive covers a different slice of
-// the cap-14 tree, and any one of them can surface a decomposition the
-// others walk past.
+// Round-4 search plan (probed on the practice set): the cap-12 trees of
+// both frames are the main producers, so both warm-ups are fed enough to
+// nearly exhaust them (final lengths of most positions, and a few
+// jackpots, sit inside those trees). A reversed-order cap-14 dive follows
+// (one practice position's 15-move decomposition sits 2.2M nodes into it;
+// in the standard order it sits past 1.0e9). A thin standard-order cap-13
+// slice is kept as insurance, then a handful of cap-14 dives under
+// rotating move orders and both frames, each carrying the incumbent so
+// far: every dive covers a different slice of the cap-14 tree, and the
+// proven ones land early (0.6M-2.2M nodes).
 // Everything is budgeted in visited nodes, never wall time, so the same
 // input always produces the same output bytes.
 import {
@@ -198,27 +195,29 @@ export function solveCube(facelets, nodeBudget = 40000000) {
   };
 
   const B = nodeBudget;
-  // Warm-up: cap-12 on both frames establishes a strong incumbent cheaply.
-  pass(cube, 12, Math.floor(B * 0.08), ORDER_STD);
-  pass(inverse, 12, Math.floor(B * 0.08), ORDER_STD);
-  // The proven jackpot dive first, while the incumbent is fresh: on the
-  // hardest practice position the reversed order finds a 15-move
-  // decomposition within ~2.2M nodes (standard order needs ~1.0e9).
+  // Round-4 plan (probed on the practice set; see makefun-work.md):
+  // the cap-12 trees are where most final lengths actually come from --
+  // the inverse warm-up alone produced five of the ten round-3 lengths,
+  // one position's 17-move solution sits 7.0M nodes into the inverse
+  // cap-12 tree (a 4.4M warm-up dies just short of it), and another's
+  // 18 sits ~12M into the cube cap-12 tree. So both warm-ups are fed
+  // enough to (nearly) exhaust their trees; whatever they leave returns
+  // to the pool for the dives. The round-3 cap-13 pass burned 41% of
+  // the budget with zero production on the practice set, so it is cut
+  // to a small insurance slice. The proven early-hitting dives keep
+  // enough room to land: cube REV (a 15-move jackpot at 2.2M nodes),
+  // inverse REV (a 19 at 0.6M), inverse ORDERS[2] (a 17 at 1.2M).
+  pass(cube, 12, Math.floor(B * 0.34), ORDER_STD);
+  pass(inverse, 12, Math.floor(B * 0.26), ORDER_STD);
   pass(cube, 14, Math.floor(B * 0.08), ORDER_REV);
-  // One standard-order cap-13 pass: the reliable producer for ordinary
-  // positions (this is the pass that carried the round-2 schedule).
-  pass(cube, 13, Math.floor(B * 0.41), ORDER_STD);
-  // More cap-14 dives under rotating move orders: the cube frame first,
-  // then the inverse frame. Each dive covers a different slice of the
-  // cap-14 tree; the incumbent tightens as dives land.
-  const diveAllot = Math.floor(B * 0.07);
+  pass(cube, 13, Math.floor(B * 0.06), ORDER_STD);
   const dives = [
-    [cube, ORDERS[2]], [cube, ORDERS[4]], [cube, ORDERS[3]],
-    [inverse, ORDER_REV], [inverse, ORDERS[2]],
+    [inverse, ORDER_REV, 0.05], [inverse, ORDERS[2], 0.05],
+    [cube, ORDERS[2], 0.04], [cube, ORDERS[4], 0.04], [cube, ORDERS[3], 0.04],
   ];
-  for (const [frame, order] of dives) {
+  for (const [frame, order, share] of dives) {
     if (shared.left <= 0) break;
-    pass(frame, 14, diveAllot, order);
+    pass(frame, 14, Math.floor(B * share), order);
   }
   // Whatever is left funds one last standard-order cap-14 pass.
   pass(cube, 14, shared.left, ORDER_STD);
