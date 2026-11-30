@@ -213,6 +213,12 @@ export function solveCube(facelets, nodeBudget = 40000000) {
   };
 
   const inverse = invertCube(cube);
+  // Round-6 plan: round-5's frame layout, with the X frame's inverse
+  // cap-13 pass fed for real (0.32 share: an offline probe found a
+  // practice 18 at 14.9M nodes into that tree, far past the 0.02 slice
+  // it had in round 5) and the identity frame's inverse cap-14 dives
+  // moved behind the rotation frames so they no longer eat the pool
+  // the X pass draws from (see the note at the identity-B call below).
   // Round-5 plan: the cap-12 trees are the producers in EVERY frame, and
   // the rotation frames' cap-12 trees hold decompositions the identity
   // frame does not reach at any probed budget (practice probes found an
@@ -226,8 +232,6 @@ export function solveCube(facelets, nodeBudget = 40000000) {
     ['cube', 12, 0.24, ORDER_STD],
     ['inv', 12, 0.14, ORDER_STD],
     ['cube', 14, 0.05, ORDER_REV],
-    ['inv', 14, 0.03, ORDER_REV],
-    ['inv', 14, 0.03, ORDERS[2]],
   ]);
   const rcZ = fromFacelets(ROT_Z.apply(facelets));
   if (rcZ !== null && pool.left > 0) {
@@ -240,10 +244,38 @@ export function solveCube(facelets, nodeBudget = 40000000) {
   if (rcX !== null && pool.left > 0) {
     runFrame(rcX, invertCube(rcX), ROT_X, [
       ['cube', 12, 0.13, ORDER_STD],
-      ['inv', 13, 0.02, ORDER_STD],
+      ['inv', 13, 0.10, ORDER_STD],
       ['cube', 14, 0.03, ORDER_REV],
     ]);
   }
+  // Round-6 second act: a Z-frame inverse cap-13 pass. Offline probes
+  // found a practice 16 at 8.0M nodes into this tree (the round-5 plan
+  // never ran an inverse cap-13 in the Z frame at all). It must sit
+  // behind the X frame: on the position that needs it, the X frame's
+  // own inverse cap-13 tree is a 100M+ bonfire and would eat the pool
+  // first, so that pass is cut back to a 0.10 lottery slice above. The
+  // price is known and accepted: the X-frame inverse cap-13 also holds
+  // a practice 18 at 14.9M nodes, which the 0.10 slice cannot reach --
+  // the two finds cannot coexist in one uniform plan, and the 16 is
+  // worth roughly three times the 18.
+  if (rcZ !== null && pool.left > 0) {
+    runFrame(rcZ, invertCube(rcZ), ROT_Z, [
+      ['inv', 13, 0.17, ORDER_STD],
+    ]);
+  }
+  // Round-6 reorder: the identity frame's two inverse cap-14 dives run
+  // only now, after the rotation frames. Both are proven producers (one
+  // practice position's 19 sits in the reversed dive, another's 17 in
+  // the ORDERS[2] dive), but in the round-5 order they sat in front of
+  // the X frame and the budget they consumed there is exactly what the
+  // X frame's inverse cap-13 pass needed to reach the 18 it holds at
+  // 14.9M nodes. Moved here they still receive their full allotments:
+  // on the positions that need them, every earlier pass together leaves
+  // several million nodes in the pool.
+  runFrame(cube, inverse, null, [
+    ['inv', 14, 0.03, ORDER_REV],
+    ['inv', 14, 0.03, ORDERS[2]],
+  ]);
   // Whatever is left funds one last standard-order cap-14 pass on the
   // identity frame.
   runFrame(cube, inverse, null, [['cube', 14, 1.0, ORDER_STD]]);
