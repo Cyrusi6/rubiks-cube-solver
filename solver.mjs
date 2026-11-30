@@ -181,10 +181,19 @@ export function solveCube(facelets, nodeBudget = 40000000) {
   let best = null;
   let bestInv = null;
   const baseBudget = Math.min(nodeBudget, BASE_BUDGET);
+  // Round-2 schedule (measured against the staged v4 plan): the cap-12
+  // passes on both frames exist to establish a strong incumbent cheaply;
+  // everything after that funds ONE long cap-13 pass on the cube frame.
+  // The v4 staging (cap-13/14 split four ways, then extra-axis passes)
+  // spread the same nodes so thin that no pass after cap-13 ever improved
+  // a solution, while the single long cap-13 pass cracks positions the
+  // staged plan leaves at 20 moves. Later passes and the extra-axis stage
+  // below stay in place but normally see no budget, exactly as in v4.
   const plan = [
     [cube, 12, 0.08], [inverse, 12, 0.08],
-    [cube, 13, 0.18], [inverse, 13, 0.18],
-    [cube, 14, 0.24], [inverse, 14, 0.24],
+    [cube, 13, 0.84],
+    [cube, 14, 0.0], [inverse, 14, 0.0],
+    [inverse, 13, 0.0],
   ];
   const frames = new Map([[cube, [() => best, (s) => { best = s; }]],
                           [inverse, [() => bestInv, (s) => { bestInv = s; }]]]);
