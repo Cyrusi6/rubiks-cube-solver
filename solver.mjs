@@ -21,6 +21,7 @@ import {
   invertCube, invertMoveSequence, isSolved, sliceCoord, slicePermCoord, twistCoord,
 } from './cube.mjs';
 import { PHASE2_MOVES, initTables } from './tables.mjs';
+import { ROT_X, ROT_Y, ROT_Z } from './rotations.mjs';
 
 let T = null;
 
@@ -166,65 +167,85 @@ export function solveCube(facelets, nodeBudget = 40000000) {
   const cube = fromFacelets(facelets);
   if (cube === null) return null;
   if (isSolved(cube)) return [];
-  const inverse = invertCube(cube);
-  const shared = { left: nodeBudget, dead: false };
+  const pool = { left: nodeBudget };
+  const B = nodeBudget;
+  let gBest = null; // best solution so far, in original-frame moves
 
-  // Incumbents are kept per frame: `best` solves the cube, `bestInv`
-  // solves its inverse; each pass first crosses the other frame's best
-  // over so no improvement is ever lost between frames.
-  let best = null;
-  let bestInv = null;
-
-  const pass = (start, cap, allotment, order) => {
-    if (shared.left <= 0 || allotment <= 0) return;
-    const isInv = start === inverse;
-    let inc = isInv ? bestInv : best;
-    const other = isInv ? best : bestInv;
-    if (other) {
-      const crossed = invertMoveSequence(other);
-      if (!inc || crossed.length < inc.length) inc = crossed;
+  // Run one frame's plan. The frame is a cube object pair (obj, invObj)
+  // plus a rotation (null for the identity frame): incumbents are carried
+  // in and out through the rotation's move map so every frame searches
+  // only for something strictly better than the global best.
+  const runFrame = (obj, invObj, rot, plan) => {
+    let best = null, bestInv = null;
+    if (gBest) {
+      const local = rot ? gBest.map(rot.mapMove) : gBest;
+      best = local;
+      bestInv = invertMoveSequence(local);
     }
-    const sub = { left: Math.min(allotment, shared.left), dead: false };
-    const startLeft = sub.left;
-    const found = searchCube(start, sub, cap, inc, order);
-    shared.left -= startLeft - Math.max(0, sub.left);
-    const cur = isInv ? bestInv : best;
-    if (found && (!cur || found.length < cur.length)) {
-      if (isInv) bestInv = found; else best = found;
+    for (const [which, cap, frac, order] of plan) {
+      if (pool.left <= 0) break;
+      const allot = Math.min(Math.floor(B * frac), pool.left);
+      if (allot <= 0) continue;
+      const start = which === 'inv' ? invObj : obj;
+      let inc = which === 'inv' ? bestInv : best;
+      const other = which === 'inv' ? best : bestInv;
+      if (other) {
+        const crossed = invertMoveSequence(other);
+        if (!inc || crossed.length < inc.length) inc = crossed;
+      }
+      const sub = { left: allot, dead: false };
+      const found = searchCube(start, sub, cap, inc, order);
+      pool.left -= allot - Math.max(0, sub.left);
+      if (found) {
+        if (which === 'inv') { if (!bestInv || found.length < bestInv.length) bestInv = found; }
+        else if (!best || found.length < best.length) best = found;
+      }
+    }
+    if (best) {
+      const cand = rot ? best.map(rot.unmapMove) : best;
+      if (!gBest || cand.length < gBest.length) gBest = cand;
+    }
+    if (bestInv) {
+      const back = invertMoveSequence(bestInv);
+      const cand = rot ? back.map(rot.unmapMove) : back;
+      if (!gBest || cand.length < gBest.length) gBest = cand;
     }
   };
 
-  const B = nodeBudget;
-  // Round-4 plan (probed on the practice set; see makefun-work.md):
-  // the cap-12 trees are where most final lengths actually come from --
-  // the inverse warm-up alone produced five of the ten round-3 lengths,
-  // one position's 17-move solution sits 7.0M nodes into the inverse
-  // cap-12 tree (a 4.4M warm-up dies just short of it), and another's
-  // 18 sits ~12M into the cube cap-12 tree. So both warm-ups are fed
-  // enough to (nearly) exhaust their trees; whatever they leave returns
-  // to the pool for the dives. The round-3 cap-13 pass burned 41% of
-  // the budget with zero production on the practice set, so it is cut
-  // to a small insurance slice. The proven early-hitting dives keep
-  // enough room to land: cube REV (a 15-move jackpot at 2.2M nodes),
-  // inverse REV (a 19 at 0.6M), inverse ORDERS[2] (a 17 at 1.2M).
-  pass(cube, 12, Math.floor(B * 0.34), ORDER_STD);
-  pass(inverse, 12, Math.floor(B * 0.26), ORDER_STD);
-  pass(cube, 14, Math.floor(B * 0.08), ORDER_REV);
-  pass(cube, 13, Math.floor(B * 0.06), ORDER_STD);
-  const dives = [
-    [inverse, ORDER_REV, 0.05], [inverse, ORDERS[2], 0.05],
-    [cube, ORDERS[2], 0.04], [cube, ORDERS[4], 0.04], [cube, ORDERS[3], 0.04],
-  ];
-  for (const [frame, order, share] of dives) {
-    if (shared.left <= 0) break;
-    pass(frame, 14, Math.floor(B * share), order);
+  const inverse = invertCube(cube);
+  // Round-5 plan: the cap-12 trees are the producers in EVERY frame, and
+  // the rotation frames' cap-12 trees hold decompositions the identity
+  // frame does not reach at any probed budget (practice probes found an
+  // 18 -> 16 and a 20 -> 19 inside the R/L-axis cap-12 warm-ups and a
+  // 19 -> 17 inside the F/B-axis one, each needing the warm-up fed to
+  // roughly 9M nodes). So the budget feeds cap-12 warm-ups in three
+  // frames first; the identity frame also keeps its three proven
+  // early-hitting cap-14 dives (hits at 0.6M-2.2M nodes). Everything
+  // else from the round-4 plan was cut to pay for the extra frames.
+  runFrame(cube, inverse, null, [
+    ['cube', 12, 0.24, ORDER_STD],
+    ['inv', 12, 0.14, ORDER_STD],
+    ['cube', 14, 0.05, ORDER_REV],
+    ['inv', 14, 0.03, ORDER_REV],
+    ['inv', 14, 0.03, ORDERS[2]],
+  ]);
+  const rcZ = fromFacelets(ROT_Z.apply(facelets));
+  if (rcZ !== null && pool.left > 0) {
+    runFrame(rcZ, invertCube(rcZ), ROT_Z, [
+      ['cube', 12, 0.17, ORDER_STD],
+      ['inv', 12, 0.15, ORDER_STD],
+    ]);
   }
-  // Whatever is left funds one last standard-order cap-14 pass.
-  pass(cube, 14, shared.left, ORDER_STD);
-
-  if (bestInv) {
-    const sol = invertMoveSequence(bestInv);
-    if (!best || sol.length < best.length) best = sol;
+  const rcX = fromFacelets(ROT_X.apply(facelets));
+  if (rcX !== null && pool.left > 0) {
+    runFrame(rcX, invertCube(rcX), ROT_X, [
+      ['cube', 12, 0.13, ORDER_STD],
+      ['inv', 13, 0.02, ORDER_STD],
+      ['cube', 14, 0.03, ORDER_REV],
+    ]);
   }
-  return best;
+  // Whatever is left funds one last standard-order cap-14 pass on the
+  // identity frame.
+  runFrame(cube, inverse, null, [['cube', 14, 1.0, ORDER_STD]]);
+  return gBest;
 }

@@ -15,7 +15,7 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // finishes early simply leaves its share unspent, and one that runs out
 // keeps the best solution it found along the way.
 const ids = readdirSync(I).sort();
-const share = Math.floor(380000000 / Math.max(1, ids.length));
+const share = Math.floor(540000000 / Math.max(1, ids.length));
 
 for (const id of ids) {
   const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
