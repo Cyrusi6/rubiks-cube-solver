@@ -93,9 +93,18 @@ export function initTables() {
     }
   });
 
+
+  // Phase 1 pruning, third table: exact distances of (twist, flip) combined.
+  const twistFlipPrun = bfsPruning(2187 * 2048, (state, visit) => {
+    const twist = (state / 2048) | 0, flip = state % 2048;
+    for (let m = 0; m < 18; m++) {
+      visit(twistMove[twist * 18 + m] * 2048 + flipMove[flip * 18 + m]);
+    }
+  });
+
   built = {
     twistMove, flipMove, sliceMove, cpermMove, epermMove, slicePermMove,
-    sliceFlipPrun, sliceTwistPrun, cpermSlicePrun, epermSlicePrun,
+    sliceFlipPrun, sliceTwistPrun, twistFlipPrun, cpermSlicePrun, epermSlicePrun,
   };
   return built;
 }

@@ -1,19 +1,18 @@
-// Two-phase solver (Kociemba's algorithm). Phase 1 brings the cube into the
-// subgroup G1 (all orientations solved, the four slice edges in the slice);
-// phase 2 solves inside G1 with the ten moves that keep it there.
+// Two-phase solver (Kociemba). Phase 1 brings the cube into the subgroup
+// G1 (orientations solved, slice edges in the slice); phase 2 solves inside
+// G1. The search enumerates phase-1 prefixes depth-first up to a cap; at
+// every G1 endpoint phase 2 runs with whatever length still beats the
+// incumbent, and failed phase-2 attempts are memoised per endpoint.
 //
-// The search is a depth-first enumeration of phase-1 prefixes up to a depth
-// cap. At every prefix that lands in G1, phase 2 is attempted with whatever
-// total length would still beat the incumbent solution, so the bound
-// tightens as better solutions are found instead of restarting the search
-// per bound. Failed phase-2 attempts are memoised per endpoint, so the same
-// endpoint never pays for the same failing depth twice.
-//
-// Solving runs in stages: a complete pass with phase-1 cap 12 on the cube
-// and its inverse (fast, always yields a solution), then improvement passes
-// with caps 13 and 14 that start from the incumbent and are pruned hard by
-// it. All budgets are visited-node counts, never wall time, so the same
-// input always produces the same output, byte for byte.
+// Two layers of diversification sit on top of the base plan:
+//  - both orientations (the cube and its inverse) with cross-pollinated
+//    incumbents, in staged passes with phase-1 caps 12, 13, 14;
+//  - once the base plan's budget share is spent, extra passes that relabel
+//    the cube's colours by a whole-cube rotation (U->R->D->L about the F/B
+//    axis, U->F->D->B about the R/L axis), retargeting the two-phase split
+//    at a different axis, which finds decompositions the base axis misses.
+// Everything is budgeted in visited nodes, never wall time, so the same
+// input always produces the same output bytes.
 import {
   applyMoves, cornerPermCoord, edgePermCoord, flipCoord, fromFacelets,
   invertCube, invertMoveSequence, isSolved, sliceCoord, slicePermCoord, twistCoord,
@@ -24,9 +23,6 @@ let T = null;
 
 function faceOf(m) { return (m / 3) | 0; }
 
-// Consecutive moves on one face merge into one move, and opposite faces
-// commute, so a shortest solution never repeats a face at once and uses each
-// opposite pair in one canonical order (higher face first).
 function allowedNext(m, prev) {
   if (prev < 0) return true;
   const f = faceOf(m), pf = faceOf(prev);
@@ -38,7 +34,8 @@ function allowedNext(m, prev) {
 function h1(twist, flip, slice) {
   const a = T.sliceFlipPrun[slice * 2048 + flip];
   const b = T.sliceTwistPrun[slice * 2187 + twist];
-  return a > b ? a : b;
+  const c = T.twistFlipPrun[twist * 2048 + flip];
+  return a > b ? (a > c ? a : c) : (b > c ? b : c);
 }
 
 function h2(cperm, eperm, slicePerm) {
@@ -47,8 +44,23 @@ function h2(cperm, eperm, slicePerm) {
   return a > b ? a : b;
 }
 
-// Depth-limited phase 2 from a G1 cube's coordinates. On success seq2 holds
-// the phase-2 moves and true is returned.
+// Merge adjacent same-face moves (quarter turns add mod 4; 0 cancels).
+// Phase 1 and phase 2 are each internally free of same-face adjacencies,
+// but their join need not be, and the checker counts tokens.
+export function mergeSeq(seq) {
+  const out = [];
+  for (const m of seq) {
+    const f = faceOf(m), q = (m % 3) + 1;
+    const last = out[out.length - 1];
+    if (last !== undefined && faceOf(last) === f) {
+      const sum = ((last % 3) + 1 + q) % 4;
+      out.pop();
+      if (sum !== 0) out.push(f * 3 + sum - 1);
+    } else out.push(m);
+  }
+  return out;
+}
+
 function phase2DFS(cperm, eperm, slicePerm, depth, limit, prev, seq2, budget) {
   if (budget.left-- < 0) { budget.dead = true; return false; }
   if (cperm === 0 && eperm === 0 && slicePerm === 0) return true;
@@ -70,12 +82,10 @@ function phase2DFS(cperm, eperm, slicePerm, depth, limit, prev, seq2, budget) {
   return false;
 }
 
-// One enumeration pass over `cube` with the given phase-1 cap, starting from
-// `incumbent` (a move array or null). Returns the best solution found.
 function searchCube(cube, budget, maxPhase1, incumbent) {
-  let best = incumbent;
-  let bestLen = incumbent ? incumbent.length : 25;
-  const failedPhase2 = new Map(); // endpoint key -> largest depth proven too small
+  let best = incumbent ? mergeSeq(incumbent) : null;
+  let bestLen = best ? best.length : 25;
+  const failedPhase2 = new Map();
 
   function phase2Attempt(endpoint, limit) {
     const cp = cornerPermCoord(endpoint);
@@ -97,16 +107,16 @@ function searchCube(cube, budget, maxPhase1, incumbent) {
     if (budget.left-- < 0) { budget.dead = true; return; }
     if (twist === 0 && flip === 0 && slice === 0) {
       const rest = phase2Attempt(applyMoves(cube, seq), bestLen - 1 - depth);
-      if (rest !== null && depth + rest.length < bestLen) {
-        best = seq.concat(rest);
-        bestLen = best.length;
+      if (rest !== null) {
+        const cand = mergeSeq(seq.concat(rest));
+        if (cand.length < bestLen) { best = cand; bestLen = cand.length; }
       }
-      return; // extending past a G1 endpoint only lengthens phase 1
+      return;
     }
     if (depth >= maxPhase1) return;
     const h = h1(twist, flip, slice);
-    if (depth + h > maxPhase1) return; // cannot reach G1 within the cap
-    if (depth + h >= bestLen) return; // cannot beat the incumbent any more
+    if (depth + h > maxPhase1) return;
+    if (depth + h >= bestLen) return;
     for (let m = 0; m < 18; m++) {
       if (!allowedNext(m, prev)) continue;
       seq.push(m);
@@ -124,8 +134,33 @@ function searchCube(cube, budget, maxPhase1, incumbent) {
   return best;
 }
 
-// Solve one facelet string. nodeBudget bounds the total search work across
-// all passes and both orientations, so the run stays deterministic.
+// Face permutations for the two extra axes, over face indices U,R,F,D,L,B.
+const PERMS = [
+  [1, 3, 2, 4, 0, 5], // about the F/B axis: U->R->D->L
+  [2, 1, 3, 5, 4, 0], // about the R/L axis: U->F->D->B
+];
+const FACE_CHARS = 'URFDLB';
+
+function relabel(facelets, perm) {
+  const map = {};
+  for (let f = 0; f < 6; f++) map[FACE_CHARS[f]] = FACE_CHARS[perm[f]];
+  return facelets.replace(/[URFDLB]/g, (ch) => map[ch]);
+}
+
+function mapMoves(seq, perm) {
+  return seq.map((m) => perm[faceOf(m)] * 3 + (m % 3));
+}
+
+function invertPerm(perm) {
+  const inv = new Array(6);
+  for (let f = 0; f < 6; f++) inv[perm[f]] = f;
+  return inv;
+}
+
+// The base two-frame plan runs on at most this many nodes; anything beyond
+// it funds the extra-axis passes.
+const BASE_BUDGET = 40000000;
+
 export function solveCube(facelets, nodeBudget = 40000000) {
   if (!T) T = initTables();
   const cube = fromFacelets(facelets);
@@ -135,40 +170,73 @@ export function solveCube(facelets, nodeBudget = 40000000) {
   const shared = { left: nodeBudget, dead: false };
 
   const pass = (start, allowance, cap, incumbent) => {
-    if (shared.left <= 0) return incumbent;
+    if (shared.left <= 0 || allowance <= 0) return incumbent;
     const sub = { left: Math.min(allowance, shared.left), dead: false };
     const found = searchCube(start, sub, cap, incumbent);
     shared.left -= Math.min(allowance, shared.left) - Math.max(0, sub.left);
     return found ?? incumbent;
   };
 
-  // Stage 1: complete cap-12 passes on both orientations.
+  // --- Base plan (the v2 schedule, budgeted against BASE_BUDGET) ---
   let best = null;
-  best = pass(cube, 8000000, 12, best);
-  const invBest = pass(inverse, 8000000, 12, null);
-  if (invBest) {
-    const sol = invertMoveSequence(invBest);
-    if (!best || sol.length < best.length) best = sol;
-  }
-  // Stage 2: improvement passes with deeper phase-1 caps, pruned by the
-  // incumbent. Work on whichever orientation the incumbent came from is
-  // pointless to duplicate, so alternate orientations with fresh incumbents
-  // expressed in that orientation's frame.
-  let bestInv = invBest;
-  const stages = [[cube, 13, () => best, (s) => { best = s; }],
-                  [inverse, 13, () => bestInv, (s) => { bestInv = s; }],
-                  [cube, 14, () => best, (s) => { best = s; }],
-                  [inverse, 14, () => bestInv, (s) => { bestInv = s; }]];
-  for (const [start, cap, get, set] of stages) {
+  let bestInv = null;
+  const baseBudget = Math.min(nodeBudget, BASE_BUDGET);
+  const plan = [
+    [cube, 12, 0.08], [inverse, 12, 0.08],
+    [cube, 13, 0.18], [inverse, 13, 0.18],
+    [cube, 14, 0.24], [inverse, 14, 0.24],
+  ];
+  const frames = new Map([[cube, [() => best, (s) => { best = s; }]],
+                          [inverse, [() => bestInv, (s) => { bestInv = s; }]]]);
+  let reserved = baseBudget;
+  for (const [start, cap, share] of plan) {
+    reserved -= Math.floor(baseBudget * share);
     if (shared.left <= 0) break;
-    const allowance = Math.floor(shared.left / 2);
-    const before = get();
-    const after = pass(start, Math.max(allowance, shared.left), cap, before);
-    if (after && after !== before) set(after);
+    const allowance = Math.min(shared.left, Math.floor(baseBudget * share) + Math.max(0, Math.min(shared.left, baseBudget) - reserved));
+    const [get, set] = frames.get(start);
+    const other = start === cube ? bestInv : best;
+    let before = get();
+    if (other) {
+      const crossed = invertMoveSequence(other);
+      if (!before || crossed.length < before.length) before = crossed;
+    }
+    const after = pass(start, Math.max(allowance, 0), cap, before);
+    if (after && (!get() || after.length < get().length)) set(after);
   }
   if (bestInv) {
     const sol = invertMoveSequence(bestInv);
     if (!best || sol.length < best.length) best = sol;
+  }
+
+  // --- Extra-axis passes on whatever budget remains ---
+  if (shared.left > 0 && best) {
+    const axisFrames = [];
+    for (const perm of PERMS) {
+      const c = fromFacelets(relabel(facelets, perm));
+      axisFrames.push([c, perm, false]);
+      axisFrames.push([invertCube(c), perm, true]);
+    }
+    const toFrame = (perm, inv) => {
+      const mapped = mapMoves(best, perm);
+      return inv ? invertMoveSequence(mapped) : mapped;
+    };
+    const axisPass = (fi, cap, allowance) => {
+      if (shared.left <= 0 || allowance <= 0) return;
+      const [c, perm, inv] = axisFrames[fi];
+      const found = pass(c, allowance, cap, toFrame(perm, inv));
+      if (!found) return;
+      const unmapped = inv ? invertMoveSequence(found) : found;
+      const back = mergeSeq(mapMoves(unmapped, invertPerm(perm)));
+      if (back.length < best.length) best = back;
+    };
+    // Cap 13 on all four axis frames, then cap 14 splitting the rest.
+    const n = axisFrames.length;
+    for (let i = 0; i < n && shared.left > 0; i++) {
+      axisPass(i, 13, Math.floor(nodeBudget * 0.03));
+    }
+    for (let i = 0; i < n && shared.left > 0; i++) {
+      axisPass(i, 14, Math.floor(shared.left / (n - i)));
+    }
   }
   return best;
 }
